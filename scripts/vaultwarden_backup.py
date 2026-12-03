@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenPGP backups for Vaultwarden; restore decrypts into a new directory."""
+"""Vaultwarden backups: post-quantum age inside OpenPGP; restore decrypts into a new directory."""
 
 import argparse
 from contextlib import closing
@@ -19,13 +19,43 @@ from pathlib import Path, PurePosixPath
 DATA = Path("/bitwarden/data")
 PUBLIC_KEYS = Path("/config/backup")
 STATE = Path("/backup-state")
-ARCHIVE_PATTERN = re.compile(r"backup\.\d{8}T\d{6}Z\.tar\.gz\.gpg")
+ARCHIVE_PATTERN = re.compile(r"backup\.\d{8}T\d{6}Z\.tar\.gz(\.age)?\.gpg")
+AGE_RECIPIENT_PATTERN = re.compile(r"age1pq1[02-9ac-hj-np-z]+")
+PQ_STANZA = "mlkem768x25519"
 TABLES = ("users", "ciphers", "folders", "attachments", "sends", "organizations", "collections")
 
 
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def pq_recipient():
+    lines = (PUBLIC_KEYS / "age-recipient.txt").read_text().splitlines()
+    values = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if len(values) != 1 or not AGE_RECIPIENT_PATTERN.fullmatch(values[0]):
+        raise RuntimeError("Expected exactly one post-quantum age recipient (age1pq1...)")
+    return values[0]
+
+
+def require_pq_layer(header):
+    lines = header.split(b"\n")
+    if lines[0] != b"age-encryption.org/v1":
+        raise RuntimeError("Inner layer is not an age v1 file")
+    stanzas = []
+    for line in lines[1:]:
+        if line.startswith(b"---"):
+            break
+        if line.startswith(b"-> "):
+            stanzas.append(line.split()[1].decode())
+    else:
+        raise RuntimeError("Inner age header is truncated")
+    if stanzas != [PQ_STANZA]:
+        raise RuntimeError("Inner layer is not encrypted to a single post-quantum age recipient")
+
+
+def gpg_status_names(text):
+    return {line.split()[1] for line in text.splitlines() if line.startswith("[GNUPG:] ") and len(line.split()) > 1}
 
 
 def database_counts(path):
@@ -112,29 +142,37 @@ def backup(config, workdir):
         raise RuntimeError("Unexpected private key in backup keyring")
     recipients = [item for fingerprint in fingerprints for item in ("--recipient", fingerprint + "!")]
     subprocess.run(gpg + ["--trust-model", "always", *recipients, "--output", str(workdir / "recipient-check.gpg"), "--encrypt"], input=b"recipient check", check=True)
+    # The age layer is inside the OpenPGP layer, so a restore needs both: breaking
+    # RSA alone yields only ML-KEM-768 + X25519 ciphertext.
+    age_recipient = pq_recipient()
+    age = ["age", "--encrypt", "--recipient", age_recipient]
+    require_pq_layer(subprocess.run(age, input=b"recipient check", stdout=subprocess.PIPE, check=True).stdout)
     created = dt.datetime.now(dt.timezone.utc)
-    name = f"backup.{created.strftime('%Y%m%dT%H%M%SZ')}.tar.gz.gpg"
+    name = f"backup.{created.strftime('%Y%m%dT%H%M%SZ')}.tar.gz.age.gpg"
     archive = workdir / name
     directory = workdir / "snapshot"
     snapshot(directory)
     record = manifest(directory, created.isoformat())
     tar = subprocess.Popen(["tar", "--create", "--gzip", "--file", "-", "--directory", str(directory), "--", "."], stdout=subprocess.PIPE)
+    inner = subprocess.Popen(age, stdin=tar.stdout, stdout=subprocess.PIPE)
+    tar.stdout.close()
     try:
-        encryption = subprocess.run(gpg + ["--trust-model", "always", "--cipher-algo", "AES256", "--compress-algo", "none", *recipients, "--output", str(archive), "--encrypt"], stdin=tar.stdout)
+        encryption = subprocess.run(gpg + ["--trust-model", "always", "--cipher-algo", "AES256", "--compress-algo", "none", *recipients, "--output", str(archive), "--encrypt"], stdin=inner.stdout)
     finally:
-        tar.stdout.close()
+        inner.stdout.close()
+        inner_status = inner.wait()
         tar_status = tar.wait()
-    if encryption.returncode or tar_status:
+    if encryption.returncode or inner_status or tar_status:
         raise RuntimeError("Archive creation or encryption failed; nothing uploaded")
-    receipt = {"archive": name, "sha256": digest(archive), "size": archive.stat().st_size, "created_utc": created.isoformat(), "recipients": fingerprints, "manifest_sha256": digest(directory / "manifest.json"), "database_counts": record["database_counts"], "file_count": len(record["files"])}
+    receipt = {"archive": name, "sha256": digest(archive), "size": archive.stat().st_size, "created_utc": created.isoformat(), "layers": ["age-" + PQ_STANZA, "openpgp"], "age_recipient_sha256": hashlib.sha256(age_recipient.encode()).hexdigest(), "recipients": fingerprints, "manifest_sha256": digest(directory / "manifest.json"), "database_counts": record["database_counts"], "file_count": len(record["files"])}
     target = remote_directory(config)
     subprocess.run(rclone("copyto", str(archive), f"{target}/{name}", "--immutable"), check=True)
-    subprocess.run(rclone("delete", target, "--min-age", config["BACKUP_KEEP_DAYS"] + "d", "--include", "backup.*.tar.gz.gpg", "--include", "backup.*.7z"), check=True)
+    subprocess.run(rclone("delete", target, "--min-age", config["BACKUP_KEEP_DAYS"] + "d", "--include", "backup.*.tar.gz.age.gpg", "--include", "backup.*.tar.gz.gpg", "--include", "backup.*.7z"), check=True)
     STATE.mkdir(mode=0o700, exist_ok=True)
     pending = STATE / "last-backup.json.tmp"
     pending.write_text(json.dumps(receipt, indent=2) + "\n")
     pending.replace(STATE / "last-backup.json")
-    print(f"[INFO] Uploaded {name}; public-key encryption and SQLite integrity checks passed", flush=True)
+    print(f"[INFO] Uploaded {name}; post-quantum age and OpenPGP encryption and SQLite integrity checks passed", flush=True)
 
 
 def extract_verified_archive(path, directory):
@@ -176,15 +214,36 @@ def extract_verified_archive(path, directory):
         return record
 
 
-def restore(archive, destination, workdir):
+def restore(archive, destination, workdir, identity):
     if destination.exists() or destination.is_symlink():
         raise RuntimeError("Restore destination must be a new directory")
+    layered = archive.name.endswith(".tar.gz.age.gpg")
+    if layered and identity is None:
+        raise RuntimeError("This archive has a post-quantum layer; pass --age-identity with the GPG-encrypted age identity")
+    if identity is not None and not layered:
+        raise RuntimeError("--age-identity applies only to .tar.gz.age.gpg archives")
     plaintext = workdir / "backup.tar.gz"
+    outer = workdir / "backup.tar.gz.age" if layered else plaintext
     # Existing user keyring/card setup and local pinentry are used for recovery.
-    decryption = subprocess.run(["gpg", "--batch", "--pinentry-mode", "ask", "--status-fd", "1", "--output", str(plaintext), "--decrypt", str(archive.resolve())], stdout=subprocess.PIPE, text=True)
-    status = {line.split()[1] for line in decryption.stdout.splitlines() if line.startswith("[GNUPG:] ")}
-    if decryption.returncode or not {"DECRYPTION_OKAY", "GOODMDC"} <= status:
+    decryption = subprocess.run(["gpg", "--batch", "--pinentry-mode", "ask", "--status-fd", "1", "--output", str(outer), "--decrypt", str(archive.resolve())], stdout=subprocess.PIPE, text=True)
+    if decryption.returncode or not {"DECRYPTION_OKAY", "GOODMDC"} <= gpg_status_names(decryption.stdout):
         raise RuntimeError("OpenPGP decryption or integrity check failed")
+    if layered:
+        with outer.open("rb") as source:
+            require_pq_layer(source.read(65536))
+        status = workdir / "identity.status"
+        # The unwrapped age identity goes through a pipe and never reaches a file.
+        unwrap = subprocess.Popen(["gpg", "--batch", "--pinentry-mode", "ask", "--status-file", str(status), "--decrypt", str(identity.resolve())], stdout=subprocess.PIPE)
+        try:
+            inner = subprocess.run(["age", "--decrypt", "--identity", "-", "--output", str(plaintext), str(outer)], stdin=unwrap.stdout)
+        finally:
+            unwrap.stdout.close()
+            unwrap_status = unwrap.wait()
+        if unwrap_status or not {"DECRYPTION_OKAY", "GOODMDC"} <= gpg_status_names(status.read_text() if status.exists() else ""):
+            raise RuntimeError("OpenPGP decryption of the age identity failed")
+        if inner.returncode:
+            raise RuntimeError("Post-quantum age decryption or integrity check failed")
+        outer.unlink()
     directory = workdir / "data"
     record = extract_verified_archive(plaintext, directory)
     shutil.copytree(directory, destination)
@@ -202,11 +261,14 @@ def main():
     parser.add_argument("operation", choices=("backup", "list", "fetch", "restore"), nargs="?", default="backup")
     parser.add_argument("archive", nargs="?")
     parser.add_argument("destination", nargs="?", type=Path)
+    parser.add_argument("--age-identity", type=Path, help="GPG-encrypted age identity, for .tar.gz.age.gpg archives")
     args = parser.parse_args()
     if args.operation == "fetch" and (not args.archive or not ARCHIVE_PATTERN.fullmatch(args.archive) or args.destination):
-        parser.error("fetch requires an exact OpenPGP backup filename")
+        parser.error("fetch requires an exact backup filename")
     if args.operation == "restore" and (not args.archive or not args.destination):
         parser.error("restore requires ARCHIVE and a new DESTINATION directory")
+    if args.operation != "restore" and args.age_identity:
+        parser.error("--age-identity applies only to restore")
     if args.operation in {"backup", "list"} and (args.archive or args.destination):
         parser.error("backup and list do not take an archive or destination")
     os.umask(0o077)
@@ -215,7 +277,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vaultwarden-backup-", dir="/dev/shm") as temporary:
         workdir = Path(temporary)
         if args.operation == "restore":
-            restore(Path(args.archive), args.destination.absolute(), workdir)
+            restore(Path(args.archive), args.destination.absolute(), workdir, args.age_identity)
         else:
             config = settings()
             if args.operation == "backup":

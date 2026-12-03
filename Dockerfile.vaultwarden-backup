@@ -25,10 +25,35 @@ COPY --from=verifier /verify/ ./
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s -X github.com/rclone/rclone/fs.Version=${VERSION}" -o rclone
 
+FROM --platform=$BUILDPLATFORM alpine@${ALPINE_DIGEST} AS age-verifier
+
+ARG AGE_COMMIT_HASH
+
+RUN apk add --no-cache git ca-certificates
+
+WORKDIR /verify
+
+RUN git init . && \
+    git remote add origin https://github.com/FiloSottile/age.git && \
+    git fetch --depth 1 origin "${AGE_COMMIT_HASH:?AGE_COMMIT_HASH is required}" && \
+    git checkout FETCH_HEAD
+
+FROM --platform=$BUILDPLATFORM golang@${GOLANG_DIGEST} AS age-builder
+
+ARG AGE_VERSION
+ARG TARGETARCH
+
+WORKDIR /src
+
+COPY --from=age-verifier /verify/ ./
+
+RUN mkdir /out && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s -X main.Version=${AGE_VERSION:?AGE_VERSION is required}" -o /out/ ./cmd/age ./cmd/age-keygen
+
 FROM alpine@${ALPINE_DIGEST} AS runtime
 
-# GPG and Python run the complete backup inside the image. No hardware is needed
-# for public-key encryption; Python's SQLite backup API handles the live WAL.
+# GPG, age and Python run the complete backup inside the image. No hardware is
+# needed for public-key encryption; Python's SQLite backup API handles the live WAL.
 RUN apk add --no-cache ca-certificates gnupg python3 tar gzip tzdata && \
     addgroup -g 1000 nonroot && \
     adduser -D -H -u 1000 -G nonroot nonroot && \
@@ -40,6 +65,7 @@ COPY --chmod=755 scripts/backup.sh scripts/restore.sh scripts/vaultwarden_backup
 FROM runtime
 
 COPY --from=builder /src/rclone /usr/local/bin/rclone
+COPY --from=age-builder /out/age /out/age-keygen /usr/local/bin/
 
 USER 1000:1000
 
