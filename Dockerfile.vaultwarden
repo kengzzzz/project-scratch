@@ -1,6 +1,6 @@
-ARG DEBIAN_DIGEST=sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-ARG GOLANG_DIGEST=sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523
-ARG RUST_DIGEST=sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2
+ARG DEBIAN_DIGEST=sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG GOLANG_DIGEST=sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+ARG RUST_DIGEST=sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
 
 FROM debian@${DEBIAN_DIGEST} AS debian-base
 FROM golang@${GOLANG_DIGEST} AS golang-base
@@ -41,23 +41,23 @@ FROM rust-base AS backend
 ARG VW_VERSION
 
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    build-essential pkg-config libssl-dev zlib1g-dev libzstd-dev && \
+    build-essential cmake pkg-config zlib1g-dev libzstd-dev && \
     rm -rf /var/lib/apt/lists/*
 
-ENV OPENSSL_STATIC=1 \
-    RUSTFLAGS="-C target-feature=+crt-static -C target-cpu=native" \
+ENV RUSTFLAGS="-C target-feature=+crt-static -C target-cpu=native" \
 	CARGO_PROFILE_RELEASE_OPT_LEVEL="3" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1" CARGO_PROFILE_RELEASE_LTO="fat" CARGO_PROFILE_RELEASE_PANIC="abort" CARGO_PROFILE_RELEASE_STRIP="true"
 
 WORKDIR /rootfs
 
 COPY --from=verifier /verified-src .
 
+# mimalloc 3 aborts at startup if the kernel page size is larger than its compiled-in guess (4 KiB); the Pi uses 16 KiB
 RUN case "$(uname -m)" in \
         aarch64|arm64) CPU_OPT="-mcpu=native" ;; \
         x86_64|amd64) CPU_OPT="-march=native" ;; \
         *) echo "Unsupported build architecture for native CPU tuning: $(uname -m)" >&2; exit 1 ;; \
     esac && \
-    export CFLAGS="$CPU_OPT" CXXFLAGS="$CPU_OPT" && \
+    export CFLAGS="$CPU_OPT -DMI_OS_PROBABLE_PAGE_SIZE=$(getconf PAGESIZE)" CXXFLAGS="$CPU_OPT" && \
     export TARGET=$(rustc -vV | sed -n 's/host: //p') && \
     VW_VERSION="${VW_VERSION}" cargo build --features "sqlite,enable_mimalloc" --release --locked --target "$TARGET" && \
     mkdir -p usr/local/bin && cp "target/$TARGET/release/vaultwarden" usr/local/bin/vaultwarden
